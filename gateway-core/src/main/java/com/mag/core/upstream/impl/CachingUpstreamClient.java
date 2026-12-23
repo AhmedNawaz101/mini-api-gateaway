@@ -5,6 +5,7 @@ import com.mag.core.cache.CacheEntry;
 import com.mag.core.cache.CacheKey;
 import com.mag.core.clock.Clock;
 import com.mag.core.model.GatewayRequest;
+import com.mag.core.upstream.CacheAwareUpstreamClient;
 import com.mag.core.upstream.UpstreamClient;
 import com.mag.core.upstream.UpstreamResponse;
 
@@ -31,7 +32,7 @@ import java.util.regex.Pattern;
  *   - Exclude private and Set-Cookie responses from caching.
  *   - A cache hit never reaches the circuit breaker (ResilientUpstreamClient is bypassed).
  */
-public class CachingUpstreamClient implements UpstreamClient {
+public class CachingUpstreamClient implements CacheAwareUpstreamClient {
 
     public static final Duration DEFAULT_TTL = Duration.ofSeconds(60);
     public static final int DEFAULT_MAX_CAPACITY = 1000;
@@ -61,32 +62,34 @@ public class CachingUpstreamClient implements UpstreamClient {
 
     @Override
     public UpstreamResponse execute(GatewayRequest request) {
-        Objects.requireNonNull(request, "request");
+        return executeWithCacheStatus(request, true, defaultTtl).response();
+    }
 
-        // Step 1: Bypass cache for non-GET methods
-        if (!"GET".equalsIgnoreCase(request.getMethod())) {
-            return delegate.execute(request);
+    @Override
+    public CacheExecution executeWithCacheStatus(GatewayRequest request, boolean cacheEnabled, Duration cacheTtl) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(cacheTtl, "cacheTtl");
+
+        if (!cacheEnabled || !"GET".equalsIgnoreCase(request.getMethod())) {
+            return new CacheExecution(delegate.execute(request), false, false);
         }
 
         CacheKey key = CacheKey.fromRequest(request);
 
-        // Step 2: Check cache for valid (non-expired) entry
         CacheEntry cached = cache.get(key);
         if (cached != null && !cached.isExpired(clock)) {
-            return cached.getResponse();
+            return new CacheExecution(cached.getResponse(), true, true);
         }
 
-        // Step 3: Single-flight loading on cache miss
-        return executeSingleFlight(key, request);
+        return executeSingleFlight(key, request, cacheTtl);
     }
 
-    private UpstreamResponse executeSingleFlight(CacheKey key, GatewayRequest request) {
+    private CacheExecution executeSingleFlight(CacheKey key, GatewayRequest request, Duration cacheTtl) {
         CompletableFuture<UpstreamResponse> future = new CompletableFuture<>();
         CompletableFuture<UpstreamResponse> leader = inFlight.putIfAbsent(key, future);
 
         if (leader != null) {
-            // Wait for leader thread to finish upstream fetch
-            return joinLeader(leader);
+            return new CacheExecution(joinLeader(leader), true, false);
         }
 
         // This thread won the race and coordinates upstream load
@@ -94,16 +97,16 @@ public class CachingUpstreamClient implements UpstreamClient {
             CacheEntry doubleCheck = cache.get(key);
             if (doubleCheck != null && !doubleCheck.isExpired(clock)) {
                 future.complete(doubleCheck.getResponse());
-                return doubleCheck.getResponse();
+                return new CacheExecution(doubleCheck.getResponse(), true, true);
             }
 
             UpstreamResponse response = delegate.execute(request);
             if (isCacheable(request, response)) {
-                Instant expiresAt = calculateExpiry(response);
+                Instant expiresAt = calculateExpiry(response, cacheTtl);
                 cache.put(key, new CacheEntry(response, expiresAt));
             }
             future.complete(response);
-            return response;
+            return new CacheExecution(response, true, false);
         } catch (Throwable t) {
             future.completeExceptionally(t);
             throw unwrapOrRethrow(t);
@@ -150,19 +153,24 @@ public class CachingUpstreamClient implements UpstreamClient {
     }
 
     public Instant calculateExpiry(UpstreamResponse response) {
+        return calculateExpiry(response, defaultTtl);
+    }
+
+    private Instant calculateExpiry(UpstreamResponse response, Duration fallbackTtl) {
         String cacheControl = getHeaderValue(response, "Cache-Control");
         if (cacheControl != null) {
             Matcher matcher = MAX_AGE_PATTERN.matcher(cacheControl);
             if (matcher.find()) {
                 try {
                     long maxAgeSeconds = Long.parseLong(matcher.group(1));
-                    return clock.now().plusSeconds(maxAgeSeconds);
+                    Duration maxAge = Duration.ofSeconds(maxAgeSeconds);
+                    return clock.now().plus(maxAge.compareTo(fallbackTtl) < 0 ? maxAge : fallbackTtl);
                 } catch (NumberFormatException | ArithmeticException ignored) {
-                    return clock.now().plus(defaultTtl);
+                    return clock.now().plus(fallbackTtl);
                 }
             }
         }
-        return clock.now().plus(defaultTtl);
+        return clock.now().plus(fallbackTtl);
     }
 
     private boolean hasHeader(UpstreamResponse response, String headerName) {

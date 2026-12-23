@@ -1,5 +1,6 @@
 package com.mag.app;
 
+import com.mag.app.metrics.GatewayMetrics;
 import com.mag.app.config.persistence.ConfigurationPersistence;
 import com.mag.app.config.persistence.PersistedConfiguration;
 import com.mag.core.resilience.CircuitBreaker;
@@ -42,6 +43,9 @@ class GatewayIntegrationTest {
     @Autowired
     private ConfigurationPersistence persistence;
 
+    @Autowired
+    private GatewayMetrics metrics;
+
     private String getBaseUrl() {
         return "http://localhost:" + port;
     }
@@ -57,7 +61,7 @@ class GatewayIntegrationTest {
     void testDashboardStaticFiles() {
         ResponseEntity<String> htmlResponse = restTemplate.getForEntity(getBaseUrl() + "/index.html", String.class);
         assertEquals(HttpStatus.OK, htmlResponse.getStatusCode());
-        assertTrue(htmlResponse.getBody().contains("MAG Demo Dashboard"));
+        assertTrue(htmlResponse.getBody().contains("Gateway Operations"));
 
         ResponseEntity<String> jsResponse = restTemplate.getForEntity(getBaseUrl() + "/dashboard.js", String.class);
         assertEquals(HttpStatus.OK, jsResponse.getStatusCode());
@@ -191,11 +195,16 @@ class GatewayIntegrationTest {
         assertEquals(HttpStatus.OK, configured.getStatusCode());
         assertEquals(rule, persistence.load().orElseThrow().rateLimitRules().get("route-fast"));
 
+        long allowedBefore = metrics.getAllowedRequests();
+        long blockedBefore = metrics.getBlockedRequests();
         ResponseEntity<String> first = restTemplate.getForEntity(getBaseUrl() + "/api/fast", String.class);
         ResponseEntity<String> second = restTemplate.getForEntity(getBaseUrl() + "/api/fast", String.class);
         assertFalse(first.getStatusCode().isSameCodeAs(HttpStatus.TOO_MANY_REQUESTS));
         assertEquals(HttpStatus.TOO_MANY_REQUESTS, second.getStatusCode());
         assertEquals("1", second.getHeaders().getFirst("Retry-After"));
+        boolean firstAllowed = first.getStatusCode().is2xxSuccessful();
+        assertEquals(allowedBefore + (firstAllowed ? 1 : 0), metrics.getAllowedRequests());
+        assertEquals(blockedBefore + (firstAllowed ? 1 : 2), metrics.getBlockedRequests());
 
         restTemplate.exchange(
                 getBaseUrl() + "/admin/rules/route-fast",

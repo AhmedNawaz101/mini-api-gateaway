@@ -6,10 +6,12 @@ import com.mag.core.filter.GatewayContext;
 import com.mag.core.filter.GatewayFilter;
 import com.mag.core.filter.PipelineBuilder;
 import com.mag.core.model.GatewayRequest;
+import com.mag.core.upstream.CacheAwareUpstreamClient;
 import com.mag.core.upstream.UpstreamClient;
 import com.mag.core.upstream.UpstreamResponse;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -77,6 +79,36 @@ class ForwardFilterTest {
                 .withForward(new ForwardFilter(upstream))
                 .build()
                 .proceed(context));
+    }
+
+    @Test
+    void forwardsRouteCachePolicyAndActualOutcomeToContext() {
+        CacheAwareUpstreamClient upstream = mock(CacheAwareUpstreamClient.class);
+        UpstreamResponse response = UpstreamResponse.builder().statusCode(200).body("ok").build();
+        when(upstream.executeWithCacheStatus(any(), org.mockito.ArgumentMatchers.eq(true),
+                org.mockito.ArgumentMatchers.eq(Duration.ofSeconds(12))))
+                .thenReturn(new CacheAwareUpstreamClient.CacheExecution(response, true, true));
+
+        RouteConfig route = RouteConfig.builder()
+                .id("cache-route")
+                .pathPattern("/resource")
+                .cacheEnabled(true)
+                .cacheTtlSeconds(12)
+                .build();
+        GatewayContext context = new GatewayContext(GatewayRequest.builder()
+                .method("GET")
+                .path("/resource")
+                .build());
+
+        new PipelineBuilder(route)
+                .withForward(new ForwardFilter(upstream, route))
+                .build()
+                .proceed(context);
+
+        assertEquals(Boolean.TRUE, context.getAttribute(ForwardFilter.CACHE_ATTEMPTED_ATTRIBUTE));
+        assertEquals(Boolean.TRUE, context.getAttribute(ForwardFilter.CACHE_HIT_ATTRIBUTE));
+        verify(upstream).executeWithCacheStatus(any(), org.mockito.ArgumentMatchers.eq(true),
+                org.mockito.ArgumentMatchers.eq(Duration.ofSeconds(12)));
     }
 
     @Test

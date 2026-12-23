@@ -161,7 +161,7 @@ mvn clean verify
 mvn -pl gateway-app -am spring-boot:run -Dspring-boot.run.profiles=mock
 
 # Run the gateway
-mvn -pl gateway-app spring-boot:run
+mvn -pl gateway-app -am spring-boot:run
 
 # Run the dummy upstream services
 mvn -pl dummy-upstreams spring-boot:run

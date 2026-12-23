@@ -5,6 +5,7 @@ import com.mag.core.cache.CacheEntry;
 import com.mag.core.cache.CacheKey;
 import com.mag.core.clock.FakeClock;
 import com.mag.core.model.GatewayRequest;
+import com.mag.core.upstream.CacheAwareUpstreamClient;
 import com.mag.core.upstream.UpstreamClient;
 import com.mag.core.upstream.UpstreamResponse;
 import org.junit.jupiter.api.BeforeEach;
@@ -24,6 +25,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -79,6 +81,57 @@ class CachingUpstreamClientTest {
         assertEquals(200, res2.getStatusCode());
         assertEquals("{\"items\": [1, 2, 3]}", res2.getBody());
         verify(mockDelegate, times(1)).execute(request);
+    }
+
+    @Test
+    @DisplayName("Disabled route bypasses cache and does not report a cache lookup")
+    void testDisabledRouteBypassesCache() {
+        CachingUpstreamClient client = new CachingUpstreamClient(mockDelegate, fakeClock, Duration.ofSeconds(60), 100);
+        GatewayRequest request = GatewayRequest.builder().method("GET").path("/api/fast").build();
+        UpstreamResponse response = UpstreamResponse.builder().statusCode(200).body("fast").build();
+        when(mockDelegate.execute(request)).thenReturn(response);
+
+        CacheAwareUpstreamClient.CacheExecution first =
+                client.executeWithCacheStatus(request, false, Duration.ZERO);
+        CacheAwareUpstreamClient.CacheExecution second =
+                client.executeWithCacheStatus(request, false, Duration.ZERO);
+
+        assertEquals(response, first.response());
+        assertEquals(response, second.response());
+        assertFalse(first.cacheAttempted());
+        assertFalse(first.cacheHit());
+        assertEquals(0, client.getCache().size());
+        verify(mockDelegate, times(2)).execute(request);
+    }
+
+    @Test
+    @DisplayName("Route TTL is used for cache entries and actual hit status is reported")
+    void testRouteTtlAndReportedCacheStatus() {
+        CachingUpstreamClient client = new CachingUpstreamClient(mockDelegate, fakeClock, Duration.ofSeconds(60), 100);
+        GatewayRequest request = GatewayRequest.builder().method("GET").path("/api/cacheable").build();
+        UpstreamResponse response = UpstreamResponse.builder()
+                .statusCode(200)
+                .header("Cache-Control", "max-age=60")
+                .body("cached")
+                .build();
+        when(mockDelegate.execute(request)).thenReturn(response);
+
+        CacheAwareUpstreamClient.CacheExecution first =
+                client.executeWithCacheStatus(request, true, Duration.ofSeconds(5));
+        assertTrue(first.cacheAttempted());
+        assertFalse(first.cacheHit());
+
+        fakeClock.advance(Duration.ofSeconds(4));
+        CacheAwareUpstreamClient.CacheExecution second =
+                client.executeWithCacheStatus(request, true, Duration.ofSeconds(5));
+        assertTrue(second.cacheHit());
+
+        fakeClock.advance(Duration.ofSeconds(2));
+        CacheAwareUpstreamClient.CacheExecution third =
+                client.executeWithCacheStatus(request, true, Duration.ofSeconds(5));
+        assertTrue(third.cacheAttempted());
+        assertFalse(third.cacheHit());
+        verify(mockDelegate, times(2)).execute(request);
     }
 
     @Test

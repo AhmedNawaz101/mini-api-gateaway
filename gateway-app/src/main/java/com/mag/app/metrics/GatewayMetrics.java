@@ -26,7 +26,6 @@ public class GatewayMetrics {
 
     public void recordCacheHit() {
         cacheHits.incrementAndGet();
-        allowedRequests.incrementAndGet();
     }
 
     public void recordCacheMiss() {

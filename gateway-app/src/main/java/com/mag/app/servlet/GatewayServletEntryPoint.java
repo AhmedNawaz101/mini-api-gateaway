@@ -16,7 +16,7 @@ import com.mag.core.http.HeaderPolicy;
 import com.mag.core.model.GatewayRequest;
 import com.mag.core.model.GatewayResponse;
 import com.mag.core.upstream.UpstreamClient;
-import com.mag.core.upstream.impl.CachingUpstreamClient;
+import com.mag.core.filter.impl.ForwardFilter;
 import com.mag.gateway.ratelimit.RateLimitGuard;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -106,21 +106,11 @@ public class GatewayServletEntryPoint {
         context.setAttribute(RateLimitFilter.REMOTE_ADDRESS_ATTRIBUTE, httpRequest.getRemoteAddr());
         context.setAttribute(RateLimitFilter.AUTH_REQUIRED_ATTRIBUTE, matchingRoute.isAuthRequired());
         try {
-            boolean wasCached = false;
-            if (upstreamClient instanceof CachingUpstreamClient cachingClient) {
-                if ("GET".equalsIgnoreCase(method)) {
-                    // Pre-check if entry was already present to count cache hits
-                    wasCached = cachingClient.getCache().containsKey(
-                            com.mag.core.cache.CacheKey.fromRequest(gatewayRequest)
-                    );
-                }
-            }
-
             new PipelineBuilder(matchingRoute)
                     .withRequestId(new RequestIdFilter())
                     .withAuth(new AuthFilter(tokenVerifier))
                     .withRateLimit(new RateLimitFilter(rateLimitGuard))
-                    .withForward(new ForwardFilter(upstreamClient))
+                    .withForward(new ForwardFilter(upstreamClient, matchingRoute))
                     .build()
                     .proceed(context);
 
@@ -129,11 +119,17 @@ public class GatewayServletEntryPoint {
                 throw new IllegalStateException("Gateway pipeline completed without a response");
             }
 
-            if (wasCached) {
-                metrics.recordCacheHit();
+            if (response.getStatusCode() >= 400) {
+                metrics.recordBlocked();
             } else {
-                metrics.recordCacheMiss();
                 metrics.recordAllowed();
+            }
+            Boolean cacheAttempted = context.getAttribute(ForwardFilter.CACHE_ATTEMPTED_ATTRIBUTE);
+            Boolean cacheHit = context.getAttribute(ForwardFilter.CACHE_HIT_ATTRIBUTE);
+            if (Boolean.TRUE.equals(cacheAttempted) && Boolean.TRUE.equals(cacheHit)) {
+                metrics.recordCacheHit();
+            } else if (Boolean.TRUE.equals(cacheAttempted)) {
+                metrics.recordCacheMiss();
             }
 
             writeResponse(httpResponse, response, context.getAttribute(RequestIdFilter.HEADER_REQUEST_ID));
